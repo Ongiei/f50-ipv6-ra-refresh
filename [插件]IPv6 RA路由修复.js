@@ -20,11 +20,6 @@
     }
 
     // 上次刷新成功策略 => 中文标签
-    const STRATEGY_LABELS = {
-        nd_renew: '标准 ND 续期（rdisc6 RS，内核原地续期，零断流）',
-
-    }
-
     // 保留上游调度器与面板，续期只使用内核收到的 RA。
     // 并发锁：同一时刻仅允许一个实例执行（watcher 调度与手动刷新互斥）；
     // 锁带存活校验与竞态重试，陈旧锁自动清理，PID 复用不会导致锁永久卡死
@@ -234,11 +229,9 @@ done
 `
 
     // ================= 小工具 =================
-    const getInterval = () => {
-        const v = Number(localStorage.getItem('rra_interval_sec'))
-        return [300,900,1800,3600].includes(v) ? v : 3600
-    }
-
+    let seconds = 3600, saving = false
+    const getInterval = () => seconds
+    const el = id => document.getElementById('rra_' + id)
     const humanInterval = (sec) => {
         if (sec % 3600 === 0) return (sec / 3600) + ' 小时'
         if (sec >= 3600) return (sec / 3600).toFixed(1) + ' 小时'
@@ -258,7 +251,7 @@ done
     }
 
     const isWatcherRunning = async () => {
-        // 除 PID 存活外，再校验 cmdline 确为调度器，防止重启后 PID 复用导致误判
+        // 除 PID 存活外，再校验 cmdline 确为自动续期，防止重启后 PID 复用导致误判
         const res = await runShellWithRoot(`P=$(timeout 2s awk '{print}' ${RRA.pidPath} 2>/dev/null); if [ -n "$P" ] && grep -q refresh_route_watch "/proc/$P/cmdline" 2>/dev/null; then echo running; else echo stopped; fi`)
         return (res?.content || '').includes('running')
     }
@@ -305,11 +298,12 @@ ping6 -c 1 -W 2 2400:3200::1 >/dev/null 2>&1 && echo "PING6:ok" || echo "PING6:f
             ifaceEl.textContent = kv('IFACE') || '--'
 
             const pingOk = kv('PING6') === 'ok'
-            pingEl.textContent = pingOk ? '正常' : '不通'
-            pingEl.style.color = pingOk ? '#4caf50' : '#f44336'
-
+            if (!kv('PING6')) throw Error('设备未响应')
+            pingEl.textContent = pingOk ? '连接正常' : '未收到回应'
+            pingEl.style.color = pingOk ? '#54c48a' : '#e9a44b'
             const route = kv('ROUTE')
-            routeEl.textContent = route || '未找到 RA 默认路由（可能已到期被删）'
+            el('hint').textContent = !route ? '缺少默认路由，可尝试手动续期。' : pingOk ? 'F50 可以通过 IPv6 访问公网。' : '单次 Ping 失败，请重新检测或查看网络详情。'
+            routeEl.textContent = route || '未找到蜂窝 IPv6 默认路由'
             const expMatch = route.match(/expires (-?\d+)sec/)
 
             if (!route) {
@@ -318,26 +312,31 @@ ping6 -c 1 -W 2 2400:3200::1 >/dev/null 2>&1 && echo "PING6:ok" || echo "PING6:f
                 barEl.style.width = '0%'
                 barEl.style.background = '#f44336'
             } else if (!expMatch) {
-                expEl.textContent = '静态路由（无 expires），无需处理'
+                expEl.textContent = '未标明到期时间'
                 expEl.style.color = ''
                 barEl.style.width = '100%'
                 barEl.style.background = '#9e9e9e'
             } else {
                 const exp = Number(expMatch[1])
                 if (exp <= 0) {
-                    expEl.textContent = '已过期，等待下次调度刷新'
+                    expEl.textContent = '已过期'
                     expEl.style.color = '#f44336'
                     barEl.style.width = '0%'
                     barEl.style.background = '#f44336'
                 } else {
-                    expEl.textContent = kano_formatTime(exp) + `（${exp}s）`
+                    expEl.textContent = Math.floor(exp/3600) + ' 小时 ' + Math.floor(exp%3600/60) + ' 分钟'
                     expEl.style.color = '#4caf50'
                     barEl.style.width = Math.min(100, Math.max(0, (exp / RRA.raLifetime) * 100)) + '%'
                     barEl.style.background = '#4caf50'
                 }
             }
         } catch (e) {
-            console.error('refreshStatus error:', e)
+            el('ping').textContent='检测失败'
+            el('ping').style.color='#e9a44b'
+            el('hint').textContent='请检查后台登录状态和高级权限。'
+            el('exp').textContent='—'
+            el('bar').style.width='0%'
+            el('route').textContent='未读取到路由'
         }
     }
 
@@ -345,6 +344,7 @@ ping6 -c 1 -W 2 2400:3200::1 >/dev/null 2>&1 && echo "PING6:ok" || echo "PING6:f
         try {
             const [res, stRes] = await Promise.all([
                 runShellWithRoot(`
+echo "IV:$(cat ${RRA.confPath} 2>/dev/null)"
 ls ${RRA.rdPath} >/dev/null 2>&1 && echo "RD:1" || echo "RD:0"
 P=$(timeout 2s awk '{print}' ${RRA.pidPath} 2>/dev/null)
 if [ -n "$P" ] && grep -q refresh_route_watch "/proc/$P/cmdline" 2>/dev/null; then echo "WATCH:1"; else echo "WATCH:0"; fi
@@ -360,43 +360,26 @@ ls ${RRA.scriptPath} >/dev/null 2>&1 && echo "INST:1" || echo "INST:0"
                 return m ? m[1].trim() : ''
             }
 
-            const installed = kv('INST') === '1'
-            const rdEl = document.querySelector('#rra_rd')
-            const watchEl = document.querySelector('#rra_watch')
-            const watchIvEl = document.querySelector('#rra_watch_iv')
-            if (rdEl) {
-                const rdOk = kv('RD') === '1'
-                rdEl.textContent = rdOk ? '已安装' : '未安装，需上传'
-                rdEl.style.color = rdOk ? '#4caf50' : '#ff9800'
-            }
-            if (watchEl) {
-                const running = kv('WATCH') === '1'
-                watchEl.textContent = running ? '运行中' : '已停止'
-                watchEl.style.color = running ? '#4caf50' : '#9e9e9e'
-            }
-            if (watchIvEl) watchIvEl.textContent = humanInterval(getInterval())
-
-            // 上次刷新成功所使用的策略
-            const stEl = document.querySelector('#rra_strategy')
-            if (stEl) {
-                const stLines = (stRes?.content || '').split('\n').map(s => s.trim()).filter(Boolean)
-                const stKey = STRATEGY_LABELS[stLines[0]] ? stLines[0] : ''
-                const stTs = Number(stLines[1])
-                if (stKey) {
-                    const when = formatTs(stTs)
-                    stEl.textContent = STRATEGY_LABELS[stKey] + (when ? `（${when}）` : '')
-                    stEl.style.color = '#4caf50'
-                } else {
-                    stEl.textContent = '暂无（尚未刷新过）'
-                    stEl.style.color = ''
-                }
-            }
-
-            const installBtn = document.querySelector('#rra_install')
-            if (installBtn) installBtn.textContent = installed ? '更新脚本' : '安装脚本'
-            if (!bootBusy) bootSwitch?.update(kv('BOOT') === '1')
+            if(!kv('WATCH') || !kv('BOOT')) throw Error('无法读取状态')
+            const running=kv('WATCH')==='1', installed=kv('INST')==='1', rd=kv('RD')==='1'
+            const iv=Number(kv('IV'))
+            if(!saving && [300,900,1800,3600].includes(iv)) seconds=iv
+            if(!saving && document.activeElement!==intervalSel) intervalSel.value=String(seconds)
+            intervalSel.disabled=saving || !installed
+            el('watch').textContent=running?'运行中':'已停止'
+            el('watch').style.color=running?'#54c48a':'inherit'
+            el('plan').textContent=!installed||!rd?'请在高级设置中安装维护脚本和续期工具。':running?
+                '每 '+humanInterval(seconds)+' 检查一次，路由缺失或剩余时间 ≤ 4 小时就续期。':'当前不会自动续期，仍可手动续期。'
+            el('rd').textContent=rd?'已安装':'未安装'
+            el('install').textContent=installed?'更新维护脚本':'安装维护脚本'
+            mmBox.replaceChildren(running?stopBtn:startBtn)
+            startBtn.disabled=!installed||!rd
+            runNowBtn.disabled=!installed||!rd||renewing
+            const [key,ts]=(stRes?.content||'').trim().split(/\s+/)
+            el('strategy').textContent=key==='nd_renew'?formatTs(Number(ts)):'暂无记录'
+            if(!bootBusy) bootSwitch.update(kv('BOOT')==='1')
         } catch (e) {
-            console.error('refreshStates error:', e)
+            el('watch').textContent='读取失败'; el('plan').textContent='请重新展开面板刷新状态。'; mmBox.replaceChildren()
         }
     }
 
@@ -408,7 +391,7 @@ ls ${RRA.scriptPath} >/dev/null 2>&1 && echo "INST:1" || echo "INST:0"
     let prevLogText = ''
     const genLog = async () => {
         const ta = document.querySelector('#rra_log')
-        if (!ta) return
+        if (!ta || !el('logs').open) return
         const res = await runShellWithRoot(`timeout 2s awk '{print}' ${RRA.logPath} 2>/dev/null | tail -n 40`)
         const text = res?.content || ''
         if (text === prevLogText) return
@@ -435,26 +418,26 @@ ls ${RRA.scriptPath} >/dev/null 2>&1 && echo "INST:1" || echo "INST:0"
         }
         const chmod = await runShellWithRoot(`chmod 700 ${RRA.scriptPath} ${RRA.watchPath}`)
         if (!chmod.success) return createToast('设置执行权限失败', 'red')
-        // 调度器正在运行则自动重启，确保新版调度器（单实例锁）/核心脚本立即生效
+        // 自动续期正在运行则自动重启，确保新版自动续期（单实例锁）/核心脚本立即生效
         let restarted = false
         if (await isWatcherRunning()) {
             await stopWatcher(true)
             restarted = await startWatcher(true)
         }
-        createToast(restarted ? '脚本安装/更新成功（调度器已重启加载新版）' : '脚本安装/更新成功', 'green')
+        createToast(restarted ? '脚本安装/更新成功（自动续期已重启加载新版）' : '脚本安装/更新成功', 'green')
         await refreshAll()
     }
 
     const runNow = async () => {
         if (!(await checkAdvancedFunc())) return createToast('请先启用高级功能', 'pink')
         if (!(await isInstalled())) return createToast('请先安装脚本', 'red')
-        createToast('正在执行刷新...')
+        createToast('正在申请续期...')
         // 末尾回显退出码：0=成功 1=出错 2=条件不满足而跳过（非移动/电信卡 / 并发锁让位）
         const res = await runShellWithRoot(`sh ${RRA.scriptPath} --renew; echo "RRA_EXIT:$?"`, 60 * 1000)
         await Promise.all([refreshAll(), genLog()])
         const m = (res?.content || '').match(/RRA_EXIT:(\d+)/)
         if (!m) createToast('执行超时或无输出，详情见日志', 'red')
-        else if (m[1] === '0') createToast('刷新完成，详情见日志', 'green')
+        else if (m[1] === '0') createToast('续期检查完成，详情见日志', 'green')
         else if (m[1] === '2') createToast('已跳过本次刷新（非移动/电信卡或已有实例在运行），详情见日志', 'orange')
         else createToast('执行出错，详情见日志', 'red')
     }
@@ -485,11 +468,11 @@ ls ${RRA.scriptPath} >/dev/null 2>&1 && echo "INST:1" || echo "INST:0"
     }
 
     const stopWatcher = async (silent = false) => {
-        // 仅当 PID 的 cmdline 确为调度器时才 kill，防止 PID 复用误杀无关进程
+        // 仅当 PID 的 cmdline 确为自动续期时才 kill，防止 PID 复用误杀无关进程
         // 1 秒后仍存活则升级 kill -9（避免 trap 被 sleep
         // 拖延导致旧实例长期占着 .watcher.lock，新实例起不来；-9 留下的陈旧锁由新实例自愈清理）
         await runShellWithRoot(`P=$(timeout 2s awk '{print}' ${RRA.pidPath} 2>/dev/null); if [ -n "$P" ] && grep -q refresh_route_watch "/proc/$P/cmdline" 2>/dev/null; then kill "$P" 2>/dev/null; sleep 1; [ -d "/proc/$P" ] && grep -q refresh_route_watch "/proc/$P/cmdline" 2>/dev/null && kill -9 "$P" 2>/dev/null; fi; rm -f ${RRA.pidPath}; true`)
-        if (!silent) createToast('调度器已停止', 'green')
+        if (!silent) createToast('自动续期已停止', 'green')
         await refreshStates()
     }
 
@@ -502,9 +485,9 @@ ls ${RRA.scriptPath} >/dev/null 2>&1 && echo "INST:1" || echo "INST:0"
             createToast('请先安装脚本', 'red')
             return false
         }
-        // 防止重复启动：调度器已在运行则直接返回（多实例会并发重复调度）
+        // 防止重复启动：自动续期已在运行则直接返回（多实例会并发重复调度）
         if (await isWatcherRunning()) {
-            if (!silent) createToast('调度器已在运行中，无需重复启动')
+            if (!silent) createToast('自动续期已在运行中，无需重复启动')
             await refreshStates()
             return true
         }
@@ -518,9 +501,9 @@ ls ${RRA.scriptPath} >/dev/null 2>&1 && echo "INST:1" || echo "INST:0"
         await new Promise(r => setTimeout(r, 1200))
         const running = await isWatcherRunning()
         if (running) {
-            if (!silent) createToast(`调度器已启动（间隔 ${humanInterval(getInterval())}）`, 'green')
+            if (!silent) createToast(`自动续期已启动（间隔 ${humanInterval(getInterval())}）`, 'green')
         } else {
-            createToast('调度器启动失败', 'red')
+            createToast('自动续期启动失败', 'red')
         }
         await refreshStates()
         return running
@@ -529,44 +512,65 @@ ls ${RRA.scriptPath} >/dev/null 2>&1 && echo "INST:1" || echo "INST:0"
     // ================= UI 挂载 =================
     const mmContainer = document.querySelector('.functions-container')
     if (!mmContainer) return
-    mmContainer.insertAdjacentHTML("afterend", `
-            <div id="IFRAME_XL_RRA" style="width: 100%; margin-top: 10px;">
-                <div class="title" style="margin: 6px 0 ;">
-                    <strong>IPv6 RA路由修复</strong>
-                    <div style="display: inline-block;" id="collapse_rra_btn"></div>
-                </div>
-                <div class="collapse" id="collapse_rra" data-name="close" style="height: 0px; overflow: hidden;">
-                    <div class="collapse_box">
-                        <div style="padding:10px;border-radius:10px;background:rgba(255,255,255,.04);font-size:.72rem;line-height:1.9;">
-                            <div>运营商：<span id="rra_op">--</span>　数据口：<span id="rra_iface">--</span>　IPv6连通：<span id="rra_ping">--</span></div>
-                            <div>调度器：<span id="rra_watch">--</span>（间隔 <span id="rra_watch_iv">--</span>）　rdisc6：<span id="rra_rd">--</span></div>
-                            <div>上次刷新策略：<span id="rra_strategy">--</span></div>
-                            <div style="word-break:break-all;opacity:.9;">当前路由：<span id="rra_route">--</span></div>
-                            <div>剩余有效期：<span id="rra_exp">--</span></div>
-                            <div style="height:6px;margin-top:4px;border-radius:4px;background:rgba(128,128,128,.25);overflow:hidden;">
-                                <div id="rra_bar" style="height:100%;width:0%;background:#4caf50;transition:all .5s;"></div>
-                            </div>
-                            <div style="margin-top:6px;font-size:.66rem;opacity:.75;">
-                                剩余寿命不足 4 小时或路由缺失时请求网关通告。保留原路由，续期后验证 IPv6 HTTPS。
-                            </div>
-                        </div>
-                        <div id="rra_action_box" style="margin:10px 0;display:flex;gap:10px;flex-wrap:wrap;align-items:center;"></div>
-
-                        <ul class="deviceList">
-                            <li style="padding:10px;">
-                                <div class="title">
-                                    <span>日志（${RRA.logPath}）</span>
-                                    <button style="margin: 0 !important;padding: 2px 6px;" id="rra_log_refresh">刷新</button>
-                                    <button style="margin: 0 !important;padding: 2px 6px;" id="rra_log_clear">清空</button>
-                                </div>
-                                <textarea id="rra_log" disabled style="margin-top: 4px;font-size:12px !important;border:none;padding:4px;margin:0;width:100%;height:260px;border-radius: 10px;overflow-x: hidden;background:transparent;"></textarea>
-                            </li>
-                        </ul>
-                    </div>
-                </div>
-            </div>
-            `)
-
+    mmContainer.insertAdjacentHTML('afterend', `<details id="IFRAME_XL_RRA" class="ipv6-maint">
+<style>
+#IFRAME_XL_RRA{margin:14px 0;color:inherit;font-size:14px;font-weight:500;line-height:1.55;--rim:rgba(128,165,195,.23);--soft:rgba(128,165,195,.075);min-width:0}
+#IFRAME_XL_RRA *{box-sizing:border-box;min-width:0}
+#IFRAME_XL_RRA summary{cursor:pointer;padding:12px 0;font-weight:650;list-style:none;display:flex;align-items:center;gap:10px}
+#IFRAME_XL_RRA summary::-webkit-details-marker{display:none}
+#IFRAME_XL_RRA summary:after{content:"";border:solid currentColor;border-width:0 2px 2px 0;width:7px;height:7px;transform:rotate(45deg);opacity:.75;margin:0 5px 4px auto}
+#IFRAME_XL_RRA[open]>summary:after,#IFRAME_XL_RRA details[open]>summary:after{transform:rotate(225deg);margin-bottom:-3px}
+#IFRAME_XL_RRA>summary{font-size:17px}
+#IFRAME_XL_RRA .ra-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,345px),1fr));gap:12px}
+#IFRAME_XL_RRA section{background:var(--soft);border:1px solid var(--rim);border-radius:14px;padding:16px;display:flex;flex-direction:column;gap:12px}
+#IFRAME_XL_RRA .ra-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:space-between}
+#IFRAME_XL_RRA .ra-line{padding-top:12px;border-top:1px solid var(--rim)}
+#IFRAME_XL_RRA small{display:block;opacity:.78;font-size:13px;font-weight:normal}
+#IFRAME_XL_RRA .ra-value{font-size:21px;font-weight:650;font-variant-numeric:tabular-nums}
+#IFRAME_XL_RRA .ra-track{height:6px;background:var(--rim);border-radius:6px;overflow:hidden;margin-top:8px}
+#IFRAME_XL_RRA #rra_bar{height:100%;width:0}
+#IFRAME_XL_RRA button,#IFRAME_XL_RRA select{margin:0!important;min-height:40px;padding:8px 13px!important;font-size:14px;cursor:pointer}
+#IFRAME_XL_RRA button:disabled{opacity:.5;cursor:wait}
+#IFRAME_XL_RRA #rra_tools{display:flex;gap:8px;flex-wrap:wrap}
+#IFRAME_XL_RRA details{border-bottom:1px solid var(--rim);padding:3px 0}
+#IFRAME_XL_RRA details[open]{padding-bottom:14px}
+#IFRAME_XL_RRA code,#IFRAME_XL_RRA textarea{display:block;overflow-wrap:anywhere;white-space:pre-wrap;border:none;width:100%;background:var(--soft);color:inherit;padding:10px;border-radius:8px;font:13px/1.6 monospace;margin:10px 0}
+#IFRAME_XL_RRA #rra_boot{display:flex;align-items:center;gap:8px}
+#IFRAME_XL_RRA #rra_boot input{width:21px;height:21px;accent-color:#1684cc;cursor:pointer}
+#IFRAME_XL_RRA .ra-track + small{margin-top:8px}
+#IFRAME_XL_RRA .ra-row button{flex-shrink:0}
+</style>
+<summary>IPv6 自动维护</summary>
+<div class="ra-grid">
+<section>
+<div class="ra-row"><strong>IPv6 联网检测</strong><button id="rra_probe">重新检测</button></div>
+<div><span class="ra-value" id="rra_ping" aria-live="polite">检测中…</span><small id="rra_hint">正在检查 F50 的 IPv6 网络</small></div>
+<div class="ra-line"><div class="ra-row">路由剩余时间 <b id="rra_exp">—</b></div>
+<div class="ra-track"><div id="rra_bar"></div></div>
+<small>上次成功续期　<span id="rra_strategy">—</span></small></div>
+<div class="ra-row" style="margin-top:auto"><small>提前向运营商申请续期</small><span id="rra_manual"></span></div>
+</section>
+<section>
+<div class="ra-row"><strong>自动续期</strong><span id="rra_action_box"></span></div>
+<div><span class="ra-value" id="rra_watch">读取中…</span><small id="rra_plan">正在读取设备设置</small></div>
+<div class="ra-row ra-line"><label for="rra_interval">检查间隔</label><span id="rra_every"></span></div>
+<div class="ra-row ra-line"><div><b>开机自启</b><small>下次开机时自动开始检查</small></div><label id="rra_boot"><span id="rra_boot_state">—</span><input type="checkbox" aria-label="开机自启" disabled></label></div>
+</section>
+</div>
+<details><summary>网络详情</summary>
+运营商　<span id="rra_op">—</span>　蜂窝接口　<span id="rra_iface">—</span>
+<code id="rra_route">—</code><small>联网检测使用 IPv6 Ping。设备之间是否直连，请在 Tailscale 中单独确认。</small></details>
+<details id="rra_logs"><summary>运行日志</summary><div class="ra-row"><small>最近 40 行</small><div><button id="rra_log_refresh">重读日志</button> <button id="rra_log_clear">清空日志</button></div></div><textarea rows="8" id="rra_log" readonly aria-label="运行日志"></textarea></details>
+<details><summary>高级设置与卸载</summary><small>续期工具 rdisc6　<span id="rra_rd">—</span>。日常使用无需重装。卸载会移除维护脚本和日志。</small><div id="rra_tools" style="margin-top:12px"></div></details>
+</details>
+`)
+    let renewing=false
+    const panel=document.getElementById('IFRAME_XL_RRA')
+    el('probe').onclick=async function(){
+        this.disabled=true
+        this.textContent='检测中…'
+        try { await refreshStatus() } finally { this.disabled=false; this.textContent='重新检测' }
+    }
     // ---------- 动作按钮 ----------
     const mmBox = document.querySelector('#rra_action_box')
 
@@ -576,26 +580,31 @@ ls ${RRA.scriptPath} >/dev/null 2>&1 && echo "INST:1" || echo "INST:0"
     installBtn.onclick = installScript
 
     const runNowBtn = document.createElement('button')
-    runNowBtn.textContent = '立即刷新'
-    runNowBtn.onclick = runNow
+    runNowBtn.textContent = '手动续期'
+    runNowBtn.onclick = async () => {
+        renewing=true
+        runNowBtn.disabled=true
+        runNowBtn.textContent='续期中…'
+        try { await runNow() } finally { renewing=false; runNowBtn.disabled=false; runNowBtn.textContent='手动续期' }
+    }
 
     const uploadBtn = document.createElement('button')
-    uploadBtn.textContent = '上传rdisc6'
+    uploadBtn.textContent = '上传续期工具'
     uploadBtn.onclick = uploadRdisc6
 
     const startBtn = document.createElement('button')
-    startBtn.textContent = '启动调度'
+    startBtn.textContent = '开启自动续期'
     startBtn.onclick = () => startWatcher()
 
     const stopBtn = document.createElement('button')
-    stopBtn.textContent = '停止调度'
+    stopBtn.textContent = '停止自动续期'
     stopBtn.onclick = () => stopWatcher()
 
     // 卸载（点击3次确认，参考示例防误触写法）
     let uniCount = 0
     let uniTimer = null
     const uninstallBtn = document.createElement('button')
-    uninstallBtn.textContent = '卸载'
+    uninstallBtn.textContent = '卸载维护脚本'
     uninstallBtn.onclick = async () => {
         if (!(await checkAdvancedFunc())) return createToast('请先启用高级功能', 'pink')
         if (uniTimer) clearTimeout(uniTimer)
@@ -613,7 +622,7 @@ ls ${RRA.scriptPath} >/dev/null 2>&1 && echo "INST:1" || echo "INST:0"
     // 调度间隔选择
     const intervalWrap = document.createElement('span')
     intervalWrap.style.cssText = 'display:inline-flex;align-items:center;gap:6px;font-size:.7rem;'
-    intervalWrap.innerHTML = `调度间隔：<select id="rra_interval" style="padding:4px 6px;border-radius:8px;border:1px solid rgba(128,128,128,.4);background:transparent;color:inherit;font-size:.7rem;">
+    intervalWrap.innerHTML = `<select id="rra_interval" style="padding:4px 6px;border-radius:8px;border:1px solid rgba(128,128,128,.4);background:transparent;color:inherit;font-size:.7rem;">
                 <option value="300">5 分钟</option>
                 <option value="900">15 分钟</option>
                 <option value="1800">30 分钟</option>
@@ -621,11 +630,10 @@ ls ${RRA.scriptPath} >/dev/null 2>&1 && echo "INST:1" || echo "INST:0"
             </select>`
 
     // 开机自启开关
-    const bootSwitch = createSwitch({
-        text: '开机自启',
-        value: false,
-        fontSize: 13,
-        onChange: async (newVal) => {
+    const input=el('boot').querySelector('input')
+    const bootSwitch={update(v){input.checked=v;input.disabled=false;el('boot_state').textContent=v?'已开启':'已关闭'}}
+    input.onchange=async () => {
+            const newVal=input.checked
             if (bootBusy) {
                 bootSwitch.update(!newVal)
                 return
@@ -646,7 +654,7 @@ ls ${RRA.scriptPath} >/dev/null 2>&1 && echo "INST:1" || echo "INST:0"
                         bootSwitch.update(false)
                         return createToast('写入开机自启失败', 'red')
                     }
-                    createToast('已设置开机自启（开机自动拉起调度器）', 'green')
+                    createToast('已设置开机自启（设备启动后开始检查）', 'green')
                 } else {
                     const r = await runShellWithRoot(`sed -i '\\|^/data/xl_ipv6_ra/refresh_route_watch[.]sh |d' ${RRA.bootPath}`)
                     if (!r.success) {
@@ -659,18 +667,12 @@ ls ${RRA.scriptPath} >/dev/null 2>&1 && echo "INST:1" || echo "INST:0"
                 bootBusy = false
                 await refreshStates()
             }
-        }
-    })
-
-    mmBox.appendChild(installBtn)
-    mmBox.appendChild(runNowBtn)
-
-    mmBox.appendChild(uploadBtn)
-    mmBox.appendChild(startBtn)
-    mmBox.appendChild(stopBtn)
-    mmBox.appendChild(uninstallBtn)
-    mmBox.appendChild(intervalWrap)
-    mmBox.appendChild(bootSwitch)
+    }
+    el('manual').appendChild(runNowBtn)
+    el('tools').append(installBtn,uploadBtn,uninstallBtn)
+    uninstallBtn.style.color='#ef807b'
+    el('every').appendChild(intervalWrap)
+    el('logs').ontoggle=()=>{if(el('logs').open) genLog()}
 
     // ---------- 日志按钮 ----------
     document.querySelector('#rra_log_refresh').onclick = () => {
@@ -692,57 +694,37 @@ ls ${RRA.scriptPath} >/dev/null 2>&1 && echo "INST:1" || echo "INST:0"
     // ---------- 调度间隔选择 ----------
     const intervalSel = document.querySelector('#rra_interval')
     intervalSel.value = String(getInterval())
-    intervalSel.onchange = async () => {
-        const v = Number(intervalSel.value)
-        localStorage.setItem('rra_interval_sec', String(v))
-        createToast(`调度间隔已设为 ${humanInterval(v)}`)
-        await refreshStates()
-        // 若调度器正在运行，重启以应用新间隔
-        if (await isWatcherRunning()) {
-            createToast('正在重启调度器以应用新间隔...')
-            await stopWatcher(true)
-            const ok = await startWatcher(true)
-            if (ok) createToast('调度器已应用新间隔', 'green')
-            // 失败时 startWatcher 内部已提示「调度器启动失败」，此处不再重复
-        }
+    intervalSel.onchange=async () => {
+        const v=Number(intervalSel.value)
+        if(saving||![300,900,1800,3600].includes(v)) return
+        saving=true
+        intervalSel.disabled=true
+        try {
+            const wasRunning=await isWatcherRunning()
+            if(!await writeTextFile(String(v),'refresh_route_watch.conf',RRA.confPath)) throw Error()
+            seconds=v
+            if(wasRunning){await stopWatcher(true); if(!await startWatcher(true)) throw Error()}
+            createToast('检查间隔已保存','green')
+        } catch {createToast('请核对检查间隔和运行状态','red')}
+        finally {saving=false;await refreshStates()}
     }
 
-    // ---------- 定时器（面板展开时轮询状态与日志） ----------
-    let statusTimer = null
-    let logTimer = null
-    const startTimers = () => {
-        stopTimers()
-        statusTimer = requestInterval(refreshAll, 30000)
-        logTimer = requestInterval(genLog, 15000)
+    let stop
+    panel.ontoggle=()=>{
+        stop?.()
+        localStorage.setItem('#collapse_rra',panel.open?'open':'close')
+        if(!panel.open) return
         refreshAll()
-        genLog()
+        stop=requestInterval(()=>{
+            if(document.hidden || !panel.open) return
+            refreshAll()
+            if(el('logs').open) genLog()
+        },30000)
     }
-    const stopTimers = () => {
-        statusTimer && statusTimer()
-        logTimer && logTimer()
-        statusTimer = null
-        logTimer = null
-    }
-
-    collapseGen("#collapse_rra_btn", "#collapse_rra", "#collapse_rra", (newVal) => {
-        newVal == 'open' ? startTimers() : stopTimers()
-    })
-    if (localStorage.getItem("#collapse_rra") == 'open') {
-        startTimers()
-    }
-
-    // ---------- 主入口按钮 ----------
-    const mainBtn = document.createElement('button')
-    mainBtn.textContent = 'IPv6 RA路由修复'
-    mainBtn.onclick = async () => {
-        if (!(await checkAdvancedFunc())) return createToast('请先启用高级功能', 'pink')
-        const collapseEl = document.querySelector('#collapse_rra')
-        if (collapseEl && collapseEl.dataset.name !== 'open') {
-            // createSwitch 的事件绑定在 checkbox input 上
-            document.querySelector('#collapse_rra_btn input')?.click()
-        }
-        scroolToTop()
-    }
+    panel.open=localStorage.getItem('#collapse_rra')==='open'
+    const mainBtn=document.createElement('button')
+    mainBtn.textContent='IPv6 自动维护'
+    mainBtn.onclick=()=>{panel.open=true;panel.scrollIntoView({block:'start'})}
     document.querySelector('.actions-buttons')?.appendChild(mainBtn)
 })()
 //</script>
