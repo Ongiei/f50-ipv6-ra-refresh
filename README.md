@@ -1,76 +1,24 @@
-# UFI-TOOLS F50 IPv6 RA 路由刷新修复插件
+# F50 IPv6 RA 路由维护
 
-## 原理
+基于 [Xiaol1n173 的插件](https://github.com/Xiaol1n173/f50-ipv6-ra-refresh/tree/8d467ab5d9d706dd0cbc56edd22fac80d9081be0) 修改。适用于有高级权限的 UFI-TOOLS 和 ARM64 F50。中国移动环境已实测，中国电信未实测。
 
-F50 仅在数据连接建立瞬间收到一次 RA，随后不再发送周期 RA，其默认路由：
+## 安装与验证
 
-```
-default via fe80::X dev sipa_ethN ... expires 65536sec
-```
+1. 下载本仓库的插件 JS 与同版本的 rdisc6。在 UFI-TOOLS 的插件功能中备份原配置，追加 JS，保存并刷新。
+2. 打开「IPv6 RA路由修复」，安装脚本并上传 rdisc6。二进制必须通过插件内固定的 SHA-256 校验。脚本、日志及锁位于 `/data/xl_ipv6_ra/`。
+3. 点击「立即刷新」，检查日志是否收到 RA、寿命是否增加以及 IPv6 HTTPS 是否可达。普通联网与 Tailscale Netcheck 分开验证。
+4. 验证成功后启动调度，按需勾选开机自启。默认每小时检查，路由缺失或剩余不超过四小时才发 RS。失败或接口暂不可用时五分钟后重查。静态路由保持原样。健康时后台检查只读本机状态，打开面板时会额外检查连通性。
 
-到期后不会被刷新，导致 IPv6 断网。本方案定时检查该路由剩余有效期并续期：
+不删除默认路由，不硬编码网关。若运营商不回应请求，保留现场并记录失败。续期后以百度或腾讯的 IPv6 HTTPS HEAD 响应验证传输层连通性，HTTP 错误码也表明服务器可达。
 
-- **路径一（标准）**：发 Router Solicitation 引出网关真 RA，内核按 ND 规程自动刷新 —— 需要 rdisc6（可选安装，没有则自动跳过）
-- **路径二（同构）**：手工重建一条与 RA 原生路由完全同构的路由：`proto ra` + `hoplimit` + `metric` + 与 RA 一致的 expires。
-   （受https://blog.cerarin.com/archives/66 启发）
+## 可选的 rex_Tailscale 兼容
 
-## 刷新流程
+仅在插件目录下存在空文件 `rex.enabled` 时启用。确认原插件进程、IPv4 对应规则与 IPv6 标记拒绝规则均存在，并且 5240 为空时，按相同蜂窝表补齐 IPv6 规则。验证失败时撤回。保留其他编号或已有规则。已添加的规则记录在 added5240，移除开关会停止补齐，当前规则可在重启后清除。
 
-1. 日志自裁剪（超 64KB 清空重记），IPv6 连通性自检（`ping6 2400:3200::1`）
-2. 运营商白名单（`gsm.sim.operator.alpha`，兼容 `,中国移动` 脏值与大小写），非移动卡跳过
-3. 动态探测活动数据口（`sipa_eth0~15` 中 state UP 的那个），不写死接口号/路由表名
-4. 查找 `default via fe80::...` 路由并解析 `expires`：
-   - 路由为静态（无 expires）→ 无需处理，退出
-   - 路由已丢失 → 按兜底参数补建
-5. **第 1 次 RS**（保留现有路由）：内核原生 RA 路由会原地续期，零断流；用户态 replace 出来的路由内核不认领，本次必然失败——由第 2 次收拾
-6. **第 2 次 RS**（删除现有默认路由后重试）：让内核从空表重建原生 RA 路由（此刻默认路由短暂真空）
-7. **回落 replace**：`ip -6 route replace` 带完整属性（`proto ra hoplimit metric expires`）重建同构路由，失败则降级为最小参数重试
-8. 回读路由验证刷新结果，成功后把所用策略（`nd_renew` / `nd_rebuild` / `ra_replace` / `ra_replace_min`）与时间戳写入 `last_strategy`
+## 回退
 
-返回值：`0`=正常或无需操作　`1`=出错　`2`=条件不满足而跳过
+关闭本插件自启，停止调度，使用面板卸载脚本，再从插件功能删除本插件。已收到的内核 RA 路由自然到期。卸载不会主动断网。历史文件 refresh_route2.sh 属于上游旧实现，不参与安装。
 
-相关命令：
+## 构建
 
-```sh
-ip -6 route show table all | grep default        # 查看 IPv6 默认路由
-ip -6 route replace default via fe80::2 dev sipa_eth8 table sipa_eth8 expires 600
-```
-
-## 插件部署
-
-1. 将 `rdisc6` 托管到可直链下载的 URL，或在插件面板用「上传rdisc6」从本地导入（下载/上传后自动校验：大小、ELF 魔数、可执行性）
-2. 在 UFI-TOOLS 中安装插件脚本，全部文件位于 `/data/xl_ipv6_ra/`：
-
-```
-/data/xl_ipv6_ra/
-├── refresh_route.sh          # 核心修复脚本
-├── refresh_route_watch.sh    # 调度器（循环执行上面的脚本）
-├── refresh_route_watch.conf  # 调度间隔（秒）
-├── refresh_route_watch.pid   # 调度器 pid
-├── rdisc6                    # 可选
-├── last_strategy             # 上次刷新成功策略
-└── refresh_route.log         # 日志
-```
-
-3. 面板内选择调度间隔（5 分钟 ~ 6 小时），按需打开「开机自启」（写入 `/sdcard/ufi_tools_boot.sh`，开机自动拉起调度器）
-4. 面板提供「删除当前路由」按钮（连续点击 3 次确认，防止误触）：手动删除当前的 RA 默认路由。删除后 IPv6 默认路由短暂真空，直到网关重新下发 RA 或下次调度重建；可立即点「立即刷新」强制从空表重建原生路由（等价于刷新流程中的第 2 次 RS 路径）。路由定位规则与状态显示、核心脚本一致（`default via fe80::...` + 活动数据口）
-
-## rdisc6 编译（aarch64 musl 静态）
-
-```sh
-# 1. 工具链
-wget https://musl.cc/aarch64-linux-musl-cross.tgz
-tar xf aarch64-linux-musl-cross.tgz
-export PATH=$PWD/aarch64-linux-musl-cross/bin:$PATH
-
-# 2. 源码（官方上游 remlab.net，版本 1.0.8）
-wget https://www.remlab.net/files/ndisc6/ndisc6-1.0.8.tar.bz2
-tar xf ndisc6-1.0.8.tar.bz2 && cd ndisc6-1.0.8
-
-# 3. 静态编译（只需要 rdisc6 这一个目标）
-./configure --host=aarch64-linux-musl CC=aarch64-linux-musl-gcc LDFLAGS="-static"
-make
-
-# 4. 确认
-file rdisc6   # 应显示: ELF 64-bit ... ARM aarch64, statically linked
-```
+rdisc6 来自 [ndisc6 1.0.8](https://www.remlab.net/files/ndisc6/ndisc6-1.0.8.tar.bz2)，对应源码和许可见 source/。在仓库根目录使用 Zig 0.13.0 运行 `sh source/build.sh`。编译日期可能影响摘要，自己重编译后需复核并同步更新 JS 内两处 SHA-256。请勿跳过校验。

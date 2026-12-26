@@ -15,41 +15,25 @@
         strategyPath: '/data/xl_ipv6_ra/last_strategy',              // 上次刷新成功策略
         logPath: '/data/xl_ipv6_ra/refresh_route.log',
         bootPath: '/sdcard/ufi_tools_boot.sh',                         // UFI-TOOLS 平台标准开机脚本
-        //defaultUrl: 'https://pan.kanokano.cn/d/UFI-TOOLS-UPDATE/plugins/rdisc6',
-        defaultUrl: 'https://raw.githubusercontent.com/Xiaol1n173/f50-ipv6-ra-refresh/refs/heads/main/rdisc6',
+
         raLifetime: 65535,   // 与网关 RA 下发的 Router Lifetime 一致
     }
 
     // 上次刷新成功策略 => 中文标签
     const STRATEGY_LABELS = {
         nd_renew: '标准 ND 续期（rdisc6 RS，内核原地续期，零断流）',
-        nd_rebuild: 'ND 重建原生路由（rdisc6 RS，内核从空表重建）',
-        ra_replace: 'RA 同构路由重建（完整属性 replace）',
-        ra_replace_min: 'RA 同构路由重建（降级最小参数 replace）',
+
     }
 
-    // 核心脚本：移植自 refresh_route.sh（修复中兴 F50 移动/电信卡 IPv6 默认路由不随 RA 刷新、65536s 后掉线）
-    // 无阈值判断：完全由定时调度驱动，每次触发直接续期
+    // 保留上游调度器与面板，续期只使用内核收到的 RA。
     // 并发锁：同一时刻仅允许一个实例执行（watcher 调度与手动刷新互斥）；
     // 锁带存活校验与竞态重试，陈旧锁自动清理，PID 复用不会导致锁永久卡死
     // 返回值：0=正常或无需操作  1=出错  2=条件不满足而跳过（含并发锁让位）
     const REFRESH_SH = String.raw`#!/system/bin/sh
-#
-# refresh_route.sh —— 修复中兴 F50（移动/电信卡）IPv6 默认路由不随 RA 刷新、65536s 后掉线的问题
-# 由 UFI-TOOLS「IPv6 RA路由修复」插件安装/维护，由 refresh_route_watch.sh 定时调度执行
-#
-# 原理：F50 用移动/电信卡时仅在数据连接建立瞬间收到一次 RA，随后不再发送周期 RA，默认路由
-#       default via fe80::X dev sipa_ethN ... expires 65536sec
-#       到期后不会被刷新，导致 IPv6 断网。本脚本每次被调度时直接为默认路由续期：
-#   路径一（标准）：发 Router Solicitation 引出网关真 RA，内核按 ND 规程自动刷新（需 rdisc6）
-#   路径二（同构）：手工重建 proto ra + hoplimit + metric + Router Lifetime 完全一致的同构路由
-# 刷新成功后，所用策略会记录到 last_strategy 文件（第1行策略key，第2行时间戳）
+umask 077
 
-# ================= 配置 =================
 RA_LIFETIME=65535           # 与网关 RA 下发的 Router Lifetime 一致（约 18.2h）
-GW_FALLBACK="fe80::2"       # 路由完全丢失时的兜底网关
-IF_PREFIX="sipa_eth"        # 厂商数据口前缀（自动探测 0~15 中 state UP 的那个）
-IF_FALLBACK="sipa_eth8"     # 探测不到 UP 口时的兜底接口
+
 STATE_DIR="/data/xl_ipv6_ra"
 LOG="/data/xl_ipv6_ra/refresh_route.log"
 LOG_MAX=65536               # 日志超过 64KB 清空重记
@@ -115,11 +99,6 @@ if [ "$(cat "$LOCK/pid" 2>/dev/null)" != "$$" ]; then
     exit 2
 fi
 
-# 可选：连通性自检（公共 IPv6 DNS）
-ping6 -c 1 -W 3 2400:3200::1 >/dev/null 2>&1 && log "IPv6 连通性 OK" || log "!! ping 不通"
-
-log "===== 开始检查 ====="
-
 # ================= 运营商白名单 =================
 OPERATOR=$(getprop gsm.sim.operator.alpha 2>/dev/null | tr -d '\r\n\t ,' | tr '[:upper:]' '[:lower:]')
 case "$OPERATOR" in
@@ -135,110 +114,76 @@ case "$OPERATOR" in
         exit 2
         ;;
 esac
-
-# ================= 探测活动数据口 =================
-DEV=""
-for i in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
-    IFACE="$IF_PREFIX$i"
-    if ip link show dev "$IFACE" 2>/dev/null | grep -q 'state UP'; then
-        DEV="$IFACE"
-        break
-    fi
-done
-[ -n "$DEV" ] || DEV="$IF_FALLBACK"
-log "数据口: $DEV"
-
-# ================= 工具函数 =================
-find_route() {
-    ip -6 route show table all 2>/dev/null | grep '^default via fe80' | grep -m1 " dev $DEV "
+# 唯一活动蜂窝口，路由表由 Android 的 IPv4 默认路由确定
+DEV=$(ip -4 route show table all | awk '$1=="default" {for(i=1;i<NF;i++) if($i=="dev" && $(i+1)~/^sipa_eth[0-9]+$/) print $(i+1)}' | sort -u)
+echo "$DEV" | grep -Eq '^sipa_eth[0-9]+$' && [ "$(echo "$DEV" | wc -w)" -eq 1 ] || { log "无法确定唯一蜂窝出口"; exit 2; }
+ip -6 addr show dev "$DEV" | grep -q 'inet6 [23].*scope global' || { log "无公网地址"; exit 2; }
+TABLE=$(ip -4 route show table all | awk -v d="$DEV" '$1=="default" {dev="";t="";for(i=1;i<NF;i++){if($i=="dev")dev=$(i+1);if($i=="table")t=$(i+1)} if(dev==d && t!=""){print t;exit}}')
+case "$TABLE" in "$DEV") ;; ''|*[!0-9]*|0|253|254|255) log "无法确认蜂窝路由表"; exit 2;; esac
+route_line() { ip -6 route show table "$TABLE" | grep '^default' | head -1; }
+ttl() { echo "$1" | sed -n 's/.*expires \([0-9][0-9]*\)sec.*/\1/p'; }
+probe() {
+    for host in www.baidu.com www.qq.com; do
+        code=$(/data/data/com.minikano.f50_sms/files/curl -q -6 --noproxy '*' -Is -m 4 -o /dev/null -w '%{http_code}' "https://$host/")
+        case "$code" in [1-5][0-9][0-9]) return 0;; esac
+    done
+    return 1
 }
-get_expires() { echo "$1" | sed -n 's/.*expires \(-\{0,1\}[0-9]\{1,\}\)sec.*/\1/p'; }
-
-# ================= 现状检查 =================
-ROUTE_LINE=$(find_route)
-OLD_EXP=$(get_expires "$ROUTE_LINE")
-[ -n "$OLD_EXP" ] || OLD_EXP=-1
-
-if [ -z "$ROUTE_LINE" ]; then
-    log "未找到 RA 默认路由（可能已到期被删），需要补建"
-elif ! echo "$ROUTE_LINE" | grep -q 'expires'; then
-    log "默认路由为静态（无 expires），无需处理"
-    exit 0
-else
-    log "剩余有效期 $OLD_EXP sec，按调度直接刷新"
-fi
-
-# 从现有路由行提取属性（路由已丢时全部走默认值）
-GW=$(echo "$ROUTE_LINE" | sed -n 's/.* via \([^ ]*\) .*/\1/p')
-TABLE=$(echo "$ROUTE_LINE" | sed -n 's/.* table \([^ ]*\).*/\1/p')
-METRIC=$(echo "$ROUTE_LINE" | sed -n 's/.* metric \([0-9]\{1,\}\) .*/\1/p')
-HOPLIMIT=$(echo "$ROUTE_LINE" | sed -n 's/.* hoplimit \([0-9]\{1,\}\) .*/\1/p')
-[ -n "$GW" ] || GW="$GW_FALLBACK"
-[ -n "$TABLE" ] || TABLE="$DEV"
-[ -n "$METRIC" ] || METRIC=1024
-[ -n "$HOPLIMIT" ] || HOPLIMIT=255
-
-# ================= 路径一：标准 ND 流程（RS -> 真 RA），可选 =================
-if [ -x "$RDISC6" ]; then
-    # --- 第1次：保留现有路由直接 RS ---
-    # 内核原生 RA 路由会原地续期，零断流；用户态 replace 出来的路由内核不认领，
-    # 本次必然失败——正好由第2次负责收拾
-    log "发送 Router Solicitation，尝试标准路径刷新（第1次，保留现有路由）..."
-    "$RDISC6" -1 -q -r 2 -w 3000 "$DEV" >/dev/null 2>&1
-    log "rdisc6 退出码 $? (0=收到RA, 2=无应答)"
-    sleep 2
-    RS_LINE=$(find_route)
-    RS_EXP=$(get_expires "$RS_LINE")
-    if [ -n "$RS_EXP" ] && [ "$RS_EXP" -gt $((OLD_EXP)) ] 2>/dev/null; then
-        log "OK 内核已按标准 ND 流程原地续期: $RS_LINE"
-        set_strategy nd_renew
+# Opt-in. Mirror only rex_Tailscale's active IPv4 rule, never replace another rule.
+ts_running() {
+    for p in $(pidof tailscaled); do
+        [ "$(readlink /proc/$p/exe)" = /data/rex_Tailscale/bin/tailscaled ] && return 0
+    done
+    return 1
+}
+ts_rule() {
+    [ -f "$STATE_DIR/rex.enabled" ] || return 0
+    ts_running || return 0
+    ip -4 rule show | grep -Eq "^5240:.*fwmark 0x80000/0xff0000 lookup $TABLE( |$)" || return 0
+    rules=$(ip -6 rule show) || return 1
+    echo "$rules" | grep -q '^5240:' && return 0
+    echo "$rules" | grep -q '^5250:.*fwmark 0x80000/0xff0000 unreachable' || return 0
+    ip -6 rule add fwmark 0x80000/0xff0000 lookup "$TABLE" priority 5240 || return 1
+    if ip -6 route get 2400:3200::1 mark 0x80000 | grep -q "dev $DEV "; then
+        log "已补齐 Tailscale IPv6 规则 5240"
+        echo "$TABLE" > "$STATE_DIR/added5240"
+    else
+        ip -6 rule del fwmark 0x80000/0xff0000 lookup "$TABLE" priority 5240
+        log "带标记的路径验证失败，已撤回"
+        return 1
+    fi
+}
+line=$(route_line)
+left=$(ttl "$line")
+before=0; [ -z "$left" ] || before=$left
+if [ -n "$line" ]; then
+    case " $line " in *" dev $DEV "*) ;; *) log "默认路由属于其他接口，跳过"; exit 2;; esac
+    ts_rule || exit 1
+    if [ -z "$left" ]; then log "静态或未知寿命，保留"; exit 0; fi
+    if [ "$left" -gt 14400 ] && [ "$1" != "--renew" ]; then
+        log "$DEV 路由剩余 $left 秒，无需续期"
         exit 0
     fi
-    log "第1次未生效（RS_EXP:$RS_EXP OLD_EXP:$OLD_EXP）——现有路由可能为用户态创建，内核无法认领"
-
-    # --- 第2次：删路由后重试，让内核从空表重建原生 RA 路由 ---
-    # 注意：此刻起 IPv6 默认路由短暂真空，直到 RA 到达或走回落 replace
-    log "删除现有默认路由后重试 RS（第2次，让内核重建原生路由）..."
-    ip -6 route del default dev "$DEV" table "$TABLE" 2>>"$LOG"
-    "$RDISC6" -1 -q -r 2 -w 3000 "$DEV" >/dev/null 2>&1
-    log "rdisc6 退出码 $? (0=收到RA, 2=无应答)"
-    sleep 2
-    RS_LINE=$(find_route)
-    RS_EXP=$(get_expires "$RS_LINE")
-    if [ -n "$RS_EXP" ] && [ "$RS_EXP" -gt $((OLD_EXP)) ] && [ "$RS_EXP" -gt 0 ] 2>/dev/null; then
-        log "OK 内核已重建原生 RA 路由: $RS_LINE"
-        set_strategy nd_rebuild
-        exit 0
-    fi
-    log "第2次仍未生效（RS_EXP:$RS_EXP），回落到手工重建"
-else
-    log "未安装 rdisc6，直接手工重建（RA 同构路由）"
 fi
-
-# ================= 路径二：手工重建与 RA 同构的路由 =================
-REPLACED=""
-if ip -6 route replace default via "$GW" dev "$DEV" table "$TABLE" \
-       proto ra hoplimit "$HOPLIMIT" metric "$METRIC" expires "$RA_LIFETIME" 2>>"$LOG"; then
-    REPLACED="ra_replace"
-else
-    log "带完整属性 replace 失败，降级为最小参数重试"
-    if ! ip -6 route replace default via "$GW" dev "$DEV" table "$TABLE" expires "$RA_LIFETIME" 2>>"$LOG"; then
-        log "!! route replace 执行失败"
-        exit 1
-    fi
-    REPLACED="ra_replace_min"
-fi
-set_strategy "$REPLACED"
-
+[ "$(sha256sum "$RDISC6" | awk '{print $1}')" = "d1fd8cfa320f2dc48065724fd19a6ba4a4197f1befbdc33b1488134ad746febe" ] || { log "rdisc6 校验失败"; exit 1; }
+"$RDISC6" -1 -q -r 2 -w 3000 "$DEV" >>"$LOG" 2>&1
+ret=$?
 sleep 1
-NEW_LINE=$(ip -6 route show table "$TABLE" 2>/dev/null | grep -m1 '^default')
-NEW_EXP=$(get_expires "$NEW_LINE")
-if [ -n "$NEW_EXP" ] && [ "$NEW_EXP" -ge $OLD_EXP ] 2>/dev/null; then
-    log "OK 刷新成功（RA 同构路由）: $NEW_LINE"
+new=$(route_line)
+after=$(ttl "$new")
+if [ -z "$after" ] || [ "$after" -le "$before" ]; then
+    log "未确认续期，保留现有路由，RS=$ret"
+    exit 1
+fi
+ts_rule || exit 1
+if probe; then
+    set_strategy nd_renew
+    log "$DEV 已收到 RA，剩余 $after 秒，IPv6 HTTPS 可达"
     exit 0
 fi
-log "!! 已执行 replace 但回读结果异常: $NEW_LINE"
+log "路由已刷新，IPv6 HTTPS 未通过"
 exit 1
+
 `
 
     // 定时调度器：每隔 INTERVAL 秒执行一次 refresh_route.sh，直到被 kill
@@ -279,16 +224,19 @@ fi
 # 双保险：防两实例交叉清理同一把陈旧锁的极小竞态窗口，回验锁内 PID 归属，不是自己就让位
 [ "$(cat "$WLOCK/pid" 2>/dev/null)" = "$$" ] || exit 0
 
+umask 077
 while true; do
     sh /data/xl_ipv6_ra/refresh_route.sh >/dev/null 2>&1
-    sleep "$INTERVAL"
+    rc=$?
+    if [ "$rc" = 1 ] || [ "$rc" = 2 ]; then sleep 300; else sleep "$INTERVAL"; fi
 done
+
 `
 
     // ================= 小工具 =================
     const getInterval = () => {
         const v = Number(localStorage.getItem('rra_interval_sec'))
-        return Number.isFinite(v) && v >= 60 ? v : 3600
+        return [300,900,1800,3600].includes(v) ? v : 3600
     }
 
     const humanInterval = (sec) => {
@@ -313,23 +261,6 @@ done
         // 除 PID 存活外，再校验 cmdline 确为调度器，防止重启后 PID 复用导致误判
         const res = await runShellWithRoot(`P=$(timeout 2s awk '{print}' ${RRA.pidPath} 2>/dev/null); if [ -n "$P" ] && grep -q refresh_route_watch "/proc/$P/cmdline" 2>/dev/null; then echo running; else echo stopped; fi`)
         return (res?.content || '').includes('running')
-    }
-
-    // 校验 rdisc6 文件是否有效：大小 -> ELF 魔数 -> 可执行性
-    const verifyRdisc6 = async () => {
-        // 1) 文件存在且大小合理（排除 404 页面残留与空文件）
-        const sz = await runShellWithRoot(`wc -c < ${RRA.rdPath} 2>/dev/null`)
-        const size = Number((sz?.content || '').trim())
-        if (!Number.isFinite(size) || size < 10240) return false
-        // 2) ELF 魔数（排除 HTML 错误页/文本文件）
-        const elf = await runShellWithRoot(`dd if=${RRA.rdPath} bs=1 count=4 2>/dev/null`)
-        const isElf = (elf?.content || '').includes('ELF')
-        if (!isElf) return false
-        // 3) 可执行性（126/127 = 无法加载执行，如架构不符）
-        const run = await runShellWithRoot(`timeout 3s ${RRA.rdPath} --help >/dev/null 2>&1; echo EXIT:$?`)
-        const m = (run?.content || '').match(/EXIT:(\d+)/)
-        if (m && (m[1] === '126' || m[1] === '127')) return false
-        return true
     }
 
     // 写文本文件到设备（目录需已存在）
@@ -358,7 +289,7 @@ DEV=""
 for i in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
     if ip link show dev sipa_eth$i 2>/dev/null | grep -q 'state UP'; then DEV=sipa_eth$i; break; fi
 done
-[ -n "$DEV" ] || DEV="sipa_eth8"
+[ -n "$DEV" ] || DEV="unknown"
 echo "IFACE:$DEV"
 RL=$(ip -6 route show table all 2>/dev/null | grep '^default via fe80' | grep -m1 " dev $DEV ")
 echo "ROUTE:$RL"
@@ -435,7 +366,7 @@ ls ${RRA.scriptPath} >/dev/null 2>&1 && echo "INST:1" || echo "INST:0"
             const watchIvEl = document.querySelector('#rra_watch_iv')
             if (rdEl) {
                 const rdOk = kv('RD') === '1'
-                rdEl.textContent = rdOk ? '已安装' : '未安装（可选，推荐）'
+                rdEl.textContent = rdOk ? '已安装' : '未安装，需上传'
                 rdEl.style.color = rdOk ? '#4caf50' : '#ff9800'
             }
             if (watchEl) {
@@ -493,7 +424,7 @@ ls ${RRA.scriptPath} >/dev/null 2>&1 && echo "INST:1" || echo "INST:0"
     const installScript = async () => {
         if (!(await checkAdvancedFunc())) return createToast('请先启用高级功能', 'pink')
         createToast('正在写入脚本...')
-        const mk = await runShellWithRoot(`mkdir -p ${RRA.dir}`)
+        const mk = await runShellWithRoot(`umask 077; mkdir -p ${RRA.dir} && chmod 700 ${RRA.dir}`)
         if (!mk.success) return createToast('创建目录失败', 'red')
 
         if (!await writeTextFile(REFRESH_SH, 'refresh_route.sh', RRA.scriptPath)) {
@@ -502,7 +433,7 @@ ls ${RRA.scriptPath} >/dev/null 2>&1 && echo "INST:1" || echo "INST:0"
         if (!await writeTextFile(WATCH_SH, 'refresh_route_watch.sh', RRA.watchPath)) {
             return createToast('写入 refresh_route_watch.sh 失败', 'red')
         }
-        const chmod = await runShellWithRoot(`chmod 777 ${RRA.scriptPath} ${RRA.watchPath}`)
+        const chmod = await runShellWithRoot(`chmod 700 ${RRA.scriptPath} ${RRA.watchPath}`)
         if (!chmod.success) return createToast('设置执行权限失败', 'red')
         // 调度器正在运行则自动重启，确保新版调度器（单实例锁）/核心脚本立即生效
         let restarted = false
@@ -517,9 +448,9 @@ ls ${RRA.scriptPath} >/dev/null 2>&1 && echo "INST:1" || echo "INST:0"
     const runNow = async () => {
         if (!(await checkAdvancedFunc())) return createToast('请先启用高级功能', 'pink')
         if (!(await isInstalled())) return createToast('请先安装脚本', 'red')
-        createToast('正在执行刷新（无 rdisc6 时约数秒，请稍候）...')
+        createToast('正在执行刷新...')
         // 末尾回显退出码：0=成功 1=出错 2=条件不满足而跳过（非移动/电信卡 / 并发锁让位）
-        const res = await runShellWithRoot(`sh ${RRA.scriptPath}; echo "RRA_EXIT:$?"`, 60 * 1000)
+        const res = await runShellWithRoot(`sh ${RRA.scriptPath} --renew; echo "RRA_EXIT:$?"`, 60 * 1000)
         await Promise.all([refreshAll(), genLog()])
         const m = (res?.content || '').match(/RRA_EXIT:(\d+)/)
         if (!m) createToast('执行超时或无输出，详情见日志', 'red')
@@ -528,81 +459,9 @@ ls ${RRA.scriptPath} >/dev/null 2>&1 && echo "INST:1" || echo "INST:0"
         else createToast('执行出错，详情见日志', 'red')
     }
 
-    // 删除当前 RA 默认路由（危险操作：删除后 IPv6 默认路由真空，直到收到新 RA 或下次调度重建；
-    // 可配合「立即刷新」强制走 nd_rebuild / ra_replace 从空表重建）
-    // 路由定位规则与状态显示、核心脚本 find_route() 保持一致：default via fe80 + dev $DEV
-    // 输出协议：RRA_DEL:none=未找到路由  RRA_DEL:ok=已删除  RRA_DEL:fail=删除后仍存在
-    const deleteRoute = async () => {
-        if (!(await checkAdvancedFunc())) return createToast('请先启用高级功能', 'pink')
-        const res = await runShellWithRoot(String.raw`
-DEV=""
-for i in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
-    if ip link show dev sipa_eth$i 2>/dev/null | grep -q 'state UP'; then DEV=sipa_eth$i; break; fi
-done
-[ -n "$DEV" ] || DEV="sipa_eth8"
-RL=$(ip -6 route show table all 2>/dev/null | grep '^default via fe80' | grep -m1 " dev $DEV ")
-if [ -z "$RL" ]; then
-    echo "RRA_DEL:none"
-    exit 0
-fi
-GW=$(echo "$RL" | sed -n 's/.* via \([^ ]*\) .*/\1/p')
-TABLE=$(echo "$RL" | sed -n 's/.* table \([^ ]*\).*/\1/p')
-[ -n "$TABLE" ] || TABLE="$DEV"
-if [ -n "$GW" ]; then
-    ip -6 route del default via "$GW" dev "$DEV" table "$TABLE" 2>/dev/null
-else
-    ip -6 route del default dev "$DEV" table "$TABLE" 2>/dev/null
-fi
-if ip -6 route show table all 2>/dev/null | grep '^default via fe80' | grep -q " dev $DEV "; then
-    echo "RRA_DEL:fail"
-else
-    echo "RRA_DEL:ok"
-fi
-`)
-        const m = (res?.content || '').match(/RRA_DEL:(\w+)/)
-        if (!m) createToast('执行超时或无输出，请重试', 'red')
-        else if (m[1] === 'none') createToast('未找到 RA 默认路由，无需删除', 'orange')
-        else if (m[1] === 'ok') createToast('已删除当前路由（可点「立即刷新」重建）', 'green')
-        else createToast('删除失败，请重试', 'red')
-        await refreshAll()
-    }
-
-    // 校验并落地 rdisc6（下载/上传共用）
     const finalizeRdisc6 = async () => {
-        const chmod = await runShellWithRoot(`chmod 777 ${RRA.rdPath}`)
-        if (!chmod.success) {
-            await refreshStates()
-            return '设置执行权限失败'
-        }
-        if (!(await verifyRdisc6())) {
-            // 校验失败：清理无效文件，避免残留假 rdisc6
-            await runShellWithRoot(`rm -f ${RRA.rdPath}`)
-            await refreshStates()
-            return '文件校验失败：不是可用的 rdisc6（aarch64 ELF）'
-        }
-        await refreshStates()
-        return null
-    }
-
-    // 下载 rdisc6：-f 让 HTTP 404/5xx 直接失败，下载后做 ELF/可执行性校验
-    const downloadRdisc6 = async () => {
-        if (!(await checkAdvancedFunc())) return createToast('请先启用高级功能', 'pink')
-        const urlInput = document.querySelector('#rra_url')
-        const url = (urlInput?.value || '').trim() || RRA.defaultUrl
-        localStorage.setItem('rra_rd_url', url)
-        createToast('开始下载 rdisc6（约 200KB）...')
-        await runShellWithRoot(`mkdir -p ${RRA.dir}`)
-        const res = await runShellWithRoot(`/data/data/com.minikano.f50_sms/files/curl -fL --connect-timeout 15 '${url}' -o ${RRA.rdPath}`, 120 * 1000)
-        if (!res.success) {
-            // 清理 curl 留下的错误页/空文件残留
-            await runShellWithRoot(`rm -f ${RRA.rdPath}`)
-            createToast('下载失败：地址不存在(404)或网络错误', 'red')
-            await refreshStates()
-            return
-        }
-        const err = await finalizeRdisc6()
-        if (err) return createToast(`下载失败：${err}`, 'red')
-        createToast('rdisc6 下载安装成功', 'green')
+        const r = await runShellWithRoot(`cd ${RRA.dir} && test "$(sha256sum rdisc6.new | awk '{print $1}')" = d1fd8cfa320f2dc48065724fd19a6ba4a4197f1befbdc33b1488134ad746febe && chmod 700 rdisc6.new && mv rdisc6.new rdisc6 && echo VERIFIED`)
+        return r?.content?.trim() === 'VERIFIED' ? '' : 'SHA-256 校验失败，保留原文件'
     }
 
     // 手动上传 rdisc6：从浏览器选择本地文件上传到设备
@@ -615,8 +474,8 @@ fi
             const file = picker.files && picker.files[0]
             if (!file) return
             createToast(`正在上传 ${file.name}（${formatBytes(file.size)}）...`)
-            await runShellWithRoot(`mkdir -p ${RRA.dir}`)
-            const ok = await saveConfig(file, RRA.rdPath)
+            await runShellWithRoot(`umask 077; mkdir -p ${RRA.dir} && chmod 700 ${RRA.dir}`)
+            const ok = await saveConfig(file, RRA.rdPath + '.new')
             if (!ok) return createToast('上传 rdisc6 失败', 'red')
             const err = await finalizeRdisc6()
             if (err) return createToast(`上传失败：${err}`, 'red')
@@ -626,10 +485,10 @@ fi
     }
 
     const stopWatcher = async (silent = false) => {
-        // 仅当 PID 的 cmdline 确为调度器时才 kill，防止 PID 复用误杀无关进程；pkill 兜底清理多实例
-        // 用 [.] 正则避免 pkill 匹配到自身命令行；1 秒后仍存活则升级 kill -9（避免 trap 被 sleep
+        // 仅当 PID 的 cmdline 确为调度器时才 kill，防止 PID 复用误杀无关进程
+        // 1 秒后仍存活则升级 kill -9（避免 trap 被 sleep
         // 拖延导致旧实例长期占着 .watcher.lock，新实例起不来；-9 留下的陈旧锁由新实例自愈清理）
-        await runShellWithRoot(`P=$(timeout 2s awk '{print}' ${RRA.pidPath} 2>/dev/null); if [ -n "$P" ] && grep -q refresh_route_watch "/proc/$P/cmdline" 2>/dev/null; then kill "$P" 2>/dev/null; sleep 1; [ -d "/proc/$P" ] && grep -q refresh_route_watch "/proc/$P/cmdline" 2>/dev/null && kill -9 "$P" 2>/dev/null; fi; rm -f ${RRA.pidPath}; pkill -f 'refresh_route_watch[.]sh' 2>/dev/null; true`)
+        await runShellWithRoot(`P=$(timeout 2s awk '{print}' ${RRA.pidPath} 2>/dev/null); if [ -n "$P" ] && grep -q refresh_route_watch "/proc/$P/cmdline" 2>/dev/null; then kill "$P" 2>/dev/null; sleep 1; [ -d "/proc/$P" ] && grep -q refresh_route_watch "/proc/$P/cmdline" 2>/dev/null && kill -9 "$P" 2>/dev/null; fi; rm -f ${RRA.pidPath}; true`)
         if (!silent) createToast('调度器已停止', 'green')
         await refreshStates()
     }
@@ -650,12 +509,12 @@ fi
             return true
         }
         // 写入当前调度间隔
-        await runShellWithRoot(`mkdir -p ${RRA.dir}`)
+        await runShellWithRoot(`umask 077; mkdir -p ${RRA.dir} && chmod 700 ${RRA.dir}`)
         if (!await writeTextFile(String(getInterval()), 'refresh_route_watch.conf', RRA.confPath)) {
             createToast('写入调度间隔失败', 'red')
             return false
         }
-        await runShellWithRoot(`sh -c '${RRA.watchPath} >/dev/null 2>&1 &'`)
+        await runShellWithRoot(`sh -c '${RRA.watchPath} </dev/null >/dev/null 2>&1 &'`)
         await new Promise(r => setTimeout(r, 1200))
         const running = await isWatcherRunning()
         if (running) {
@@ -688,12 +547,11 @@ fi
                                 <div id="rra_bar" style="height:100%;width:0%;background:#4caf50;transition:all .5s;"></div>
                             </div>
                             <div style="margin-top:6px;font-size:.66rem;opacity:.75;">
-                                原理：F50 用移动/电信卡时仅在数据连接建立瞬间收到一次 RA，之后不会收到周期RA，造成ipv6默认路由 expires 65536s 到期后不会被刷新，导致 IPv6 断网；本插件由定时调度周期性续期，优先使用 rdisc6 进行标准 ND 流程，不可用时回退到仅对原路由续期。
+                                剩余寿命不足 4 小时或路由缺失时请求网关通告。保留原路由，续期后验证 IPv6 HTTPS。
                             </div>
                         </div>
                         <div id="rra_action_box" style="margin:10px 0;display:flex;gap:10px;flex-wrap:wrap;align-items:center;"></div>
-                        <div style="font-size:.7rem;opacity:.85;margin:6px 0 4px 0;">rdisc6 下载地址（aarch64 musl 静态构建；无法下载时可用「上传rdisc6」从本地文件导入）：</div>
-                        <input id="rra_url" style="width:100%;box-sizing:border-box;padding:6px 8px;border-radius:8px;border:1px solid rgba(128,128,128,.4);background:transparent;color:inherit;font-size:.7rem;" placeholder="${RRA.defaultUrl}" />
+
                         <ul class="deviceList">
                             <li style="padding:10px;">
                                 <div class="title">
@@ -721,23 +579,6 @@ fi
     runNowBtn.textContent = '立即刷新'
     runNowBtn.onclick = runNow
 
-    // 删除当前路由（点击3次确认，参考卸载按钮防误触写法）
-    let delCount = 0
-    let delTimer = null
-    const deleteRouteBtn = document.createElement('button')
-    deleteRouteBtn.textContent = '删除当前路由'
-    deleteRouteBtn.onclick = async () => {
-        if (delTimer) clearTimeout(delTimer)
-        delTimer = setTimeout(() => { delCount = 0 }, 2000)
-        if (delCount++ < 2) return createToast(`危险操作！再点击 ${3 - delCount} 次确认删除路由（IPv6 将短暂断流）`, 'pink')
-        delCount = 0
-        await deleteRoute()
-    }
-
-    const downloadBtn = document.createElement('button')
-    downloadBtn.textContent = '下载rdisc6'
-    downloadBtn.onclick = downloadRdisc6
-
     const uploadBtn = document.createElement('button')
     uploadBtn.textContent = '上传rdisc6'
     uploadBtn.onclick = uploadRdisc6
@@ -762,7 +603,7 @@ fi
         if (uniCount++ < 2) return createToast(`危险操作！再点击 ${3 - uniCount} 次确认卸载`, 'pink')
         uniCount = 0
         await stopWatcher(true)
-        await runShellWithRoot(`sed -i '/refresh_route_watch/d' ${RRA.bootPath}`)
+        await runShellWithRoot(`sed -i '\\|^/data/xl_ipv6_ra/refresh_route_watch[.]sh |d' ${RRA.bootPath}`)
         const res = await runShellWithRoot(`rm -rf ${RRA.dir}`)
         if (!res.success) return createToast('卸载失败', 'red')
         createToast('卸载成功（插件目录已删除，含日志）', 'green')
@@ -777,8 +618,6 @@ fi
                 <option value="900">15 分钟</option>
                 <option value="1800">30 分钟</option>
                 <option value="3600">1 小时</option>
-                <option value="7200">2 小时</option>
-                <option value="21600">6 小时</option>
             </select>`
 
     // 开机自启开关
@@ -802,14 +641,14 @@ fi
                     return createToast('请先安装脚本', 'red')
                 }
                 if (newVal) {
-                    const r = await runShellWithRoot(`grep -qF 'refresh_route_watch' ${RRA.bootPath} || echo '${RRA.watchPath} >/dev/null 2>&1 &' >> ${RRA.bootPath}`)
+                    const r = await runShellWithRoot(`grep -qF 'refresh_route_watch' ${RRA.bootPath} || echo '${RRA.watchPath} </dev/null >/dev/null 2>&1 &' >> ${RRA.bootPath}`)
                     if (!r.success) {
                         bootSwitch.update(false)
                         return createToast('写入开机自启失败', 'red')
                     }
                     createToast('已设置开机自启（开机自动拉起调度器）', 'green')
                 } else {
-                    const r = await runShellWithRoot(`sed -i '/refresh_route_watch/d' ${RRA.bootPath}`)
+                    const r = await runShellWithRoot(`sed -i '\\|^/data/xl_ipv6_ra/refresh_route_watch[.]sh |d' ${RRA.bootPath}`)
                     if (!r.success) {
                         bootSwitch.update(true)
                         return createToast('移除开机自启失败', 'red')
@@ -825,8 +664,7 @@ fi
 
     mmBox.appendChild(installBtn)
     mmBox.appendChild(runNowBtn)
-    mmBox.appendChild(deleteRouteBtn)
-    mmBox.appendChild(downloadBtn)
+
     mmBox.appendChild(uploadBtn)
     mmBox.appendChild(startBtn)
     mmBox.appendChild(stopBtn)
@@ -842,7 +680,7 @@ fi
     document.querySelector('#rra_log_clear').onclick = async () => {
         // 清空而非删除：顺带确保目录与日志文件存在（防止日志缺失影响脚本自愈与记录），
         // 并用标记校验结果，避免"清空后文件消失"这类静默异常
-        const res = await runShellWithRoot(`mkdir -p ${RRA.dir} && : > ${RRA.logPath} && chmod 666 ${RRA.logPath} 2>/dev/null; [ -f ${RRA.logPath} ] && echo RRA_LOG_OK || echo RRA_LOG_FAIL`)
+        const res = await runShellWithRoot(`umask 077; mkdir -p ${RRA.dir} && chmod 700 ${RRA.dir} && : > ${RRA.logPath} && chmod 600 ${RRA.logPath} 2>/dev/null; [ -f ${RRA.logPath} ] && echo RRA_LOG_OK || echo RRA_LOG_FAIL`)
         const ok = (res?.content || '').includes('RRA_LOG_OK')
         const ta = document.querySelector('#rra_log')
         prevLogText = ''
@@ -850,11 +688,6 @@ fi
         await genLog()
         ok ? createToast('日志已清空', 'green') : createToast('清空失败：日志文件无法创建，请检查插件目录', 'red')
     }
-
-    // ---------- 下载地址输入框 ----------
-    const urlInput = document.querySelector('#rra_url')
-    urlInput.value = localStorage.getItem('rra_rd_url') || RRA.defaultUrl
-    urlInput.onchange = () => localStorage.setItem('rra_rd_url', urlInput.value.trim())
 
     // ---------- 调度间隔选择 ----------
     const intervalSel = document.querySelector('#rra_interval')
@@ -879,8 +712,8 @@ fi
     let logTimer = null
     const startTimers = () => {
         stopTimers()
-        statusTimer = requestInterval(refreshAll, 5000)
-        logTimer = requestInterval(genLog, 2000)
+        statusTimer = requestInterval(refreshAll, 30000)
+        logTimer = requestInterval(genLog, 15000)
         refreshAll()
         genLog()
     }
