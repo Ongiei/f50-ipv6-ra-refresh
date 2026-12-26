@@ -370,6 +370,8 @@ ls ${RRA.scriptPath} >/dev/null 2>&1 && echo "INST:1" || echo "INST:0"
             el('watch').style.color=running?'#4caf50':'inherit'
             el('plan').textContent=!installed||!rd?'请在脚本管理中安装维护脚本和续期工具。':running?
                 '路由缺失或有效期剩余 4 小时以内，自动请求续期。':'当前不会自动续期，仍可手动续期。'
+            el('auto').title=el('plan').textContent
+            el('more').textContent=!installed||!rd?'安装设置':el('extra').hidden?'更多':'收起'
             el('rd').textContent=rd?'已安装':'未安装'
             el('install').textContent=installed?'更新维护脚本':'安装维护脚本'
             mmBox.replaceChildren(running?stopBtn:startBtn)
@@ -528,22 +530,30 @@ ls ${RRA.scriptPath} >/dev/null 2>&1 && echo "INST:1" || echo "INST:0"
                                 <div id="rra_bar" style="height:100%;width:0%;background:#4caf50;transition:all .5s;"></div>
                             </div>
                         </div>
-                        <div style="margin:10px 0;display:flex;gap:10px;flex-wrap:wrap;align-items:center">
-                            <strong>手动操作</strong>
-                            <button id="rra_probe">重新检测</button><span id="rra_manual"></span>
+                        <div id="rra_menu" style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px 20px;margin:8px 0;font-size:.72rem">
+                            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                                <button id="rra_probe" title="只检测 IPv6 连通性，不更改路由">重新检测</button>
+                                <span id="rra_manual"></span>
+                                <button id="rra_more" aria-expanded="false" aria-controls="rra_extra" title="查看路由详情和管理维护脚本">更多</button>
+                            </div>
+                            <div style="display:flex;align-items:center;gap:8px 12px;flex-wrap:wrap">
+                                <div style="display:flex;align-items:center;gap:8px">
+                                    <span id="rra_auto">自动续期　<span id="rra_watch">—</span></span>
+                                    <span id="rra_action_box"></span>
+                                </div>
+                                <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+                                    <label id="rra_every" title="检查间隔"></label>
+                                    <div id="rra_boot" title="下次开机时启动自动续期，不改变当前运行状态"></div>
+                                </div>
+                            </div>
                         </div>
-                        <div style="margin:10px 0;display:flex;gap:10px;flex-wrap:wrap;align-items:center">
-                            <strong>自动续期</strong><span id="rra_watch">—</span><span id="rra_action_box"></span>
-                            <label id="rra_every">检查间隔　</label><div id="rra_boot"></div>
-                        </div>
-                        <div id="rra_plan" style="font-size:.66rem;opacity:.75"></div>
-                        <details style="margin:12px 0">
-                            <summary style="cursor:pointer">路由详情与脚本管理</summary>
+                        <div id="rra_extra" hidden>
+                            <div id="rra_plan" style="font-size:.72rem"></div>
                             <div style="word-break:break-all;opacity:.9;font-size:.72rem;margin:8px 0">当前路由：<span id="rra_route">—</span></div>
                             <div id="rra_tools" style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
                                 <span>续期工具 rdisc6：<span id="rra_rd">—</span></span>
                             </div>
-                        </details>
+                        </div>
                         <ul class="deviceList">
                             <li style="padding:10px;">
                                 <div class="title">
@@ -615,16 +625,16 @@ ls ${RRA.scriptPath} >/dev/null 2>&1 && echo "INST:1" || echo "INST:0"
     // 调度间隔选择
     const intervalWrap = document.createElement('span')
     intervalWrap.style.cssText = 'display:inline-flex;align-items:center;gap:6px;font-size:.7rem;'
-    intervalWrap.innerHTML = `<select id="rra_interval" style="padding:4px 6px;border-radius:8px;border:1px solid rgba(128,128,128,.4);background:transparent;color:inherit;font-size:.7rem;">
-                <option value="300">5 分钟</option>
-                <option value="900">15 分钟</option>
-                <option value="1800">30 分钟</option>
-                <option value="3600">1 小时</option>
+    intervalWrap.innerHTML = `<select id="rra_interval" aria-label="自动续期检查间隔" style="padding:4px 6px;border-radius:8px;border:1px solid rgba(128,128,128,.4);background:transparent;color:inherit;font-size:.7rem;">
+                <option value="300">每 5 分钟</option>
+                <option value="900">每 15 分钟</option>
+                <option value="1800">每 30 分钟</option>
+                <option value="3600">每小时</option>
             </select>`
 
     // 开机自启开关
     const bootSwitch = createSwitch({
-        text: '开机时启动自动续期',
+        text: '开机自启',
         value: false,
         fontSize: 13,
         onChange: async (newVal) => {
@@ -663,6 +673,15 @@ ls ${RRA.scriptPath} >/dev/null 2>&1 && echo "INST:1" || echo "INST:0"
             }
         }
     })
+    runNowBtn.title='立即向运营商申请 IPv6 路由续期'
+    startBtn.title='现在启动自动续期'
+    stopBtn.title='停止本次自动续期，不改变开机自启设置'
+    el('more').onclick=()=>{
+        const extra=el('extra')
+        extra.hidden=!extra.hidden
+        el('more').setAttribute('aria-expanded',String(!extra.hidden))
+        el('more').textContent=extra.hidden?'更多':'收起'
+    }
     el('manual').appendChild(runNowBtn)
     el('tools').append(installBtn,uploadBtn,uninstallBtn)
     el('every').appendChild(intervalWrap)
