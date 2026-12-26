@@ -514,56 +514,56 @@ ls ${RRA.scriptPath} >/dev/null 2>&1 && echo "INST:1" || echo "INST:0"
                 </div>
                 <div class="collapse" id="collapse_rra" data-name="close" style="height: 0px; overflow: hidden;">
                     <div class="collapse_box">
-                        <div id="rra_split" style="display:grid;gap:12px;font-size:.72rem;align-items:start">
-                            <div id="rra_menu" style="min-width:0;display:grid;gap:10px">
-                                <div style="line-height:1.9">
-                                    <div>IPv6 联网　<span id="rra_ping">检测中</span>　<span id="rra_op">—</span></div>
-                                    <div id="rra_hint"></div>
-                                    <div style="display:flex;flex-wrap:wrap;column-gap:18px">
-                                        <span>剩余时间　<span id="rra_exp">—</span></span>
-                                        <span>上次续期　<span id="rra_strategy">—</span></span>
+                        <ul class="deviceList">
+                            <li id="rra_split" style="padding:10px 16px;display:flex;flex-wrap:wrap;gap:10px;align-items:flex-start">
+                                <div id="rra_menu" style="flex:1 1 410px;min-width:0;display:grid;grid-template-columns:minmax(0,1fr);gap:10px">
+                                    <div style="line-height:1.9">
+                                        <div>IPv6 联网　<span id="rra_ping">检测中</span>　<span id="rra_op">—</span></div>
+                                        <div id="rra_hint"></div>
+                                        <div style="display:flex;flex-wrap:wrap;column-gap:18px">
+                                            <span>剩余时间　<span id="rra_exp">—</span></span>
+                                            <span>上次续期　<span id="rra_strategy">—</span></span>
+                                        </div>
+                                    </div>
+                                    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                                        <span>手动操作</span>
+                                        <button id="rra_probe" title="只检查 IPv6 连通性">重新检测</button>
+                                        <span id="rra_manual"></span>
+                                    </div>
+                                    <div style="display:flex;align-items:center;gap:8px 12px;flex-wrap:wrap">
+                                        <div style="display:flex;align-items:center;gap:8px">
+                                            <span id="rra_auto">自动续期　<span id="rra_watch">—</span></span>
+                                            <span id="rra_action_box"></span>
+                                        </div>
+                                        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+                                            <label id="rra_every" title="检查间隔"></label>
+                                            <div id="rra_boot" title="下次开机时启动自动续期，不改变当前运行状态"></div>
+                                        </div>
+                                    </div>
+                                    <div style="display:flex;gap:8px">
+                                        <button id="rra_network" aria-expanded="false" aria-controls="rra_info">路由详情 ▸</button>
+                                        <button id="rra_manage" aria-expanded="false" aria-controls="rra_scripts">脚本管理 ▸</button>
+                                    </div>
+                                    <div id="rra_info" hidden style="line-height:1.7;overflow-wrap:anywhere">
+                                        <div id="rra_plan"></div>
+                                        <div>蜂窝接口　<span id="rra_iface">—</span></div>
+                                        <div id="rra_route">—</div>
+                                    </div>
+                                    <div id="rra_scripts" hidden>
+                                        <div>续期工具 rdisc6　<span id="rra_rd">—</span></div>
+                                        <div id="rra_tools" style="display:flex;gap:8px;flex-wrap:wrap;margin-top:6px"></div>
                                     </div>
                                 </div>
-                                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-                                    <span>手动操作</span>
-                                    <button id="rra_probe" title="只检查 IPv6 连通性">重新检测</button>
-                                    <span id="rra_manual"></span>
-                                </div>
-                                <div style="display:flex;align-items:center;gap:8px 12px;flex-wrap:wrap">
-                                    <div style="display:flex;align-items:center;gap:8px">
-                                        <span id="rra_auto">自动续期　<span id="rra_watch">—</span></span>
-                                        <span id="rra_action_box"></span>
-                                    </div>
-                                    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
-                                        <label id="rra_every" title="检查间隔"></label>
-                                        <div id="rra_boot" title="下次开机时启动自动续期，不改变当前运行状态"></div>
-                                    </div>
-                                </div>
-                                <div style="display:flex;gap:8px">
-                                    <button id="rra_network" aria-expanded="false" aria-controls="rra_info">路由详情 ▸</button>
-                                    <button id="rra_manage" aria-expanded="false" aria-controls="rra_scripts">脚本管理 ▸</button>
-                                </div>
-                                <div id="rra_info" hidden style="line-height:1.7;overflow-wrap:anywhere">
-                                    <div id="rra_plan"></div>
-                                    <div>蜂窝接口　<span id="rra_iface">—</span></div>
-                                    <div id="rra_route">—</div>
-                                </div>
-                                <div id="rra_scripts" hidden>
-                                    <div>续期工具 rdisc6　<span id="rra_rd">—</span></div>
-                                    <div id="rra_tools" style="display:flex;gap:8px;flex-wrap:wrap;margin-top:6px"></div>
-                                </div>
-                            </div>
-                            <ul class="deviceList" style="min-width:0;margin:0;padding:0">
-                                <li style="padding:8px 10px">
+                                <div id="rra_log_column" style="flex:1 1 410px;min-width:0">
                                     <div class="title">
                                         <button id="rra_log_toggle" aria-controls="rra_log" aria-expanded="false" style="padding:2px 6px;margin:0">运行日志 ▸</button>
                                         <button id="rra_log_refresh" style="padding:2px 6px;margin:0" hidden>刷新</button>
                                         <button id="rra_log_clear" style="padding:2px 6px;margin:0" hidden>清空</button>
                                     </div>
-                                    <textarea id="rra_log" aria-label="最近 40 行运行日志" readonly hidden style="font:12px/1.5 monospace;border:none;margin:4px 0 0;padding:0;width:100%;height:126px;resize:none;overflow:auto;background:transparent;color:inherit"></textarea>
-                                </li>
-                            </ul>
-                        </div>
+                                    <textarea id="rra_log" aria-label="最近 40 行运行日志" readonly hidden style="font-family:monospace;font-size:12px!important;line-height:18px;border:none;margin:8px 0 0;vertical-align:top;padding:0;width:100%;height:126px;resize:none;overflow:auto;background:transparent;color:inherit"></textarea>
+                                </div>
+                            </li>
+                        </ul>
                     </div>
                 </div>
             </div>
@@ -699,14 +699,16 @@ ls ${RRA.scriptPath} >/dev/null 2>&1 && echo "INST:1" || echo "INST:0"
     }
     el('log_toggle').onclick=()=>showLog(el('log').hidden)
     let wide
-    function arrange(width) {
-        if(width<=0 || wide===(width>=850)) return
-        wide=width>=850
-        el('split').style.gridTemplateColumns=wide?'minmax(0, 46fr) minmax(0, 54fr)':'minmax(0,1fr)'
+    function syncColumns() {
+        const menu=el('menu')
+        if (!menu.offsetWidth) return
+        const sideBySide=el('log_column').offsetTop===menu.offsetTop
+        if (wide===sideBySide) return
+        wide=sideBySide
         showLog(wide)
     }
-    arrange(el('split').clientWidth)
-    new ResizeObserver(([entry])=>arrange(entry.contentRect.width)).observe(el('split'))
+    syncColumns()
+    new ResizeObserver(syncColumns).observe(el('split'))
     el('manual').appendChild(runNowBtn)
     el('tools').append(installBtn,uploadBtn,uninstallBtn)
     el('every').appendChild(intervalWrap)
